@@ -45,8 +45,13 @@ local DefaultConfig = {
     UiTheme = "Light", -- "Light" | "Dark"
     UiOpacity = 88, -- 35..100 percent
 
-    -- Aimbot
+    -- Aimbot & Silent Aim & Spinbot
     AimbotEnabled = false,
+    SilentAimEnabled = false,
+    SilentAimHitChance = 100,
+    SpinbotEnabled = false,
+    SpinbotSpeed = 28,
+    SpinbotSpinCamera = false,
     TriggerbotEnabled = false,
     NoRecoilSpread = false,
     NoCameraShake = false,
@@ -124,8 +129,12 @@ local DefaultConfig = {
     UnlockCamZoom = false,
     FpsBoost = false,
 
-    -- Movement / Noclip / Car
+    -- Movement / Noclip / Escape / Car
     AntiRagdoll = false,
+    AutoEscapeEnabled = false,
+    AutoEscapeHp = 25,
+    EscapeMethod = "Nearest Hide", -- "Nearest Hide" | "Roof / Sky" | "Owned Car" | "Fence / Safe"
+
     NoclipEnabled = false,
     NoclipMode = "Smart Root", -- "Smart Root" | "Phase Step" | "Bypass"
     NoclipBypassSpeed = 22,
@@ -135,6 +144,9 @@ local DefaultConfig = {
     UnlockClimbing = false,
     PlayerFlyEnabled = false,
     PlayerFlySpeed = 55,
+    GroundFollowEnabled = false,
+    GroundFollowHeight = 3.5,
+    GroundFollowShowPlatform = false,
     WalkSpeedEnabled = false,
     WalkSpeedValue = 22,
     JumpPowerEnabled = false,
@@ -169,6 +181,10 @@ local DefaultConfig = {
     Hotkeys = {
         Menu = Enum.KeyCode.RightShift,
         AimbotEnabled = Enum.KeyCode.X,
+        SilentAimEnabled = nil,
+        SpinbotEnabled = Enum.KeyCode.Z,
+        PanicEscape = nil,
+        StopTeleport = nil,
         AimHold = Enum.UserInputType.MouseButton2,
         AimPart = Enum.KeyCode.H,
         AimPartyCheck = Enum.KeyCode.P,
@@ -180,6 +196,7 @@ local DefaultConfig = {
         AntiRagdoll = nil,
         NoclipEnabled = Enum.KeyCode.N,
         PlayerFlyEnabled = Enum.KeyCode.G,
+        GroundFollowEnabled = nil,
         CarNoclipEnabled = Enum.KeyCode.M,
         CarFlyEnabled = Enum.KeyCode.V,
         AutoRobEnabled = Enum.KeyCode.F,
@@ -249,6 +266,17 @@ local ColorPickerRefreshers = {}
 local InputRefreshers = {}
 local KeybindButtons = {}
 local SavedCanCollide = setmetatable({}, { __mode = "k" })
+local H4MExt = {
+    LockedTargetPlayer = nil,
+    lastEscapeAt = 0,
+    TeleportSessionId = 0,
+    IsTeleporting = false,
+    SuppressFallUntil = 0,
+    SavedWorldCanCollide = setmetatable({}, { __mode = "k" }),
+    SavedAntiRagdollCarParts = setmetatable({}, { __mode = "k" }),
+    GroundFollowPlatform = nil,
+    GroundFollowLastY = nil,
+}
 local SavedPromptHold = setmetatable({}, { __mode = "k" })
 local SavedHitboxes = setmetatable({}, { __mode = "k" })
 local SavedRagdollHumanoids = setmetatable({}, { __mode = "k" })
@@ -713,7 +741,19 @@ local function testCarHitOnPart(carModel, partPos, shotOrigin)
     return "unknown"
 end
 
--- AIM: in-vehicle selalu lock ke kepala, bukan chest/body mobil
+-- AIM: in-vehicle & on-foot selalu lock ke kepala jika Head dipilih / di kendaraan
+function H4MExt.getHeadHitPart(character)
+    local rrHead = character:FindFirstChild("RRHitHead")
+    if rrHead and rrHead:IsA("BasePart") then
+        return rrHead
+    end
+    local head = character:FindFirstChild("Head")
+    if head and head:IsA("BasePart") then
+        return head
+    end
+    return nil
+end
+
 local function getAimPart(character, hum, shotOrigin)
     if not character then
         return nil, nil
@@ -721,45 +761,31 @@ local function getAimPart(character, hum, shotOrigin)
     local seat = hum and hum.SeatPart
     if seat then
         local carModel = getCarFromSeat(seat)
-        local order = { "RRHitHead", "Head", "Hitbox_Chest", "Hitbox_Belly", "Hitbox_Legs" }
-
-        local fallbackPart = nil
-        local headPart = nil
-        if carModel and shotOrigin then
-            for _, name in ipairs(order) do
-                local p = character:FindFirstChild(name)
-                if p and p:IsA("BasePart") and p.CanQuery then
-                    if not fallbackPart then
-                        fallbackPart = p
-                    end
-                    if name == "RRHitHead" or name == "Head" then
-                        headPart = p
-                    end
-                    local hitKind = testCarHitOnPart(carModel, p.Position, shotOrigin)
-                    if hitKind == "person" then
-                        return p, carModel
-                    end
+        local headPart = H4MExt.getHeadHitPart(character)
+        if headPart then
+            if Config.AimWallCheck and carModel and shotOrigin then
+                local hitKind = testCarHitOnPart(carModel, headPart.Position, shotOrigin)
+                if hitKind == "body" then
+                    return nil, carModel
                 end
             end
-            if Config.AimWallCheck and not headPart then
-                return nil, carModel
-            end
-            if headPart then
-                return headPart, carModel
-            end
+            return headPart, carModel
         end
 
-        for _, name in ipairs(order) do
+        for _, name in ipairs({ "Hitbox_Chest", "UpperTorso", "Torso", "HumanoidRootPart" }) do
             local p = character:FindFirstChild(name)
             if p and p:IsA("BasePart") then
                 return p, carModel
             end
         end
-        return fallbackPart, carModel
+        return nil, carModel
     end
 
     if Config.AimPart == "Head" then
-        return character:FindFirstChild("RRHitHead") or character:FindFirstChild("Head"), nil
+        local headPart = H4MExt.getHeadHitPart(character)
+        if headPart then
+            return headPart, nil
+        end
     end
     return character:FindFirstChild("Hitbox_Chest")
         or character:FindFirstChild("UpperTorso")
@@ -784,32 +810,26 @@ local function getTargetVelocity(part, character, hum)
     return Vector3.zero
 end
 
--- AIM: lead diperketat, default lead aktif walau config prediction mati
+-- AIM: dead-center ke kepala secara default (0.00 = rewind hit), lead hanya jika prediction aktif
 local function getPredictedPosition(part, character, hum)
     local pos = part.Position
     local targetHum = hum or (character and character:FindFirstChildOfClass("Humanoid"))
     local isDriving = targetHum and targetHum.SeatPart ~= nil
 
-    local vel = getTargetVelocity(part, character, targetHum)
     local amount = 0
     if isDriving then
-        amount = (Config.CarAimPrediction and Config.CarPredictionAmount > 0)
-            and Config.CarPredictionAmount or 0.055
+        if Config.CarAimPrediction and Config.CarPredictionAmount > 0 then
+            amount = Config.CarPredictionAmount
+        end
     else
-        amount = (Config.AimPrediction and Config.PredictionAmount > 0)
-            and Config.PredictionAmount or 0.045
+        if Config.AimPrediction and Config.PredictionAmount > 0 then
+            amount = Config.PredictionAmount
+        end
     end
 
     if amount > 0 then
+        local vel = getTargetVelocity(part, character, targetHum)
         pos = pos + (vel * amount)
-    end
-
-    local cam = workspace.CurrentCamera
-    if cam then
-        local dist = (pos - cam.CFrame.Position).Magnitude
-        if dist > 150 then
-            pos = pos + Vector3.new(0, math.clamp(dist * 0.00018, 0, 2.5), 0)
-        end
     end
 
     return pos
@@ -964,7 +984,56 @@ local function openNearbyDoors(pos, radius)
     end
 end
 
-local function tweenSingleLeg(root, goalCF, speed, isAutoRob)
+function H4MExt.stopTeleport(silent)
+    H4MExt.TeleportSessionId += 1
+    IsTeleporting = false
+    if ActiveTween then
+        pcall(function() ActiveTween:Cancel() end)
+        ActiveTween = nil
+    end
+    local char = LocalPlayer.Character
+    local hum = char and char:FindFirstChildOfClass("Humanoid")
+    local root = char and char:FindFirstChild("HumanoidRootPart")
+    if hum and root then
+        pcall(function() hum:MoveTo(root.Position) end)
+        pcall(function()
+            root.AssemblyLinearVelocity = Vector3.zero
+            root.AssemblyAngularVelocity = Vector3.zero
+        end)
+    end
+    if not silent and ToastFn then
+        ToastFn("Teleport stopped!", Color3.fromRGB(251, 191, 36))
+    end
+end
+
+function H4MExt.stopAutoRob(silent)
+    Config.AutoRobEnabled = false
+    if ToggleRefreshers.AutoRobEnabled then
+        pcall(ToggleRefreshers.AutoRobEnabled)
+    end
+    if RobStatusLabel then
+        RobStatusLabel.Text = "Status: Stopped"
+    end
+    H4MExt.stopTeleport(true)
+    if not silent and ToastFn then
+        ToastFn("Auto Rob & Teleport stopped!", Color3.fromRGB(251, 113, 133))
+    end
+end
+
+function H4MExt.shouldAbortTravel(sessionId, isAutoRob)
+    if not ScriptAlive or sessionId ~= H4MExt.TeleportSessionId then
+        return true
+    end
+    if isAutoRob and not Config.AutoRobEnabled then
+        return true
+    end
+    return false
+end
+
+local function tweenSingleLeg(root, goalCF, speed, isAutoRob, sessionId)
+    if H4MExt.shouldAbortTravel(sessionId, isAutoRob) then
+        return false
+    end
     local dist = (root.Position - goalCF.Position).Magnitude
     if dist <= 3 then
         return true
@@ -981,11 +1050,66 @@ local function tweenSingleLeg(root, goalCF, speed, isAutoRob)
         done = true
     end)
     while not done and root.Parent do
-        if isAutoRob and not Config.AutoRobEnabled then
+        if H4MExt.shouldAbortTravel(sessionId, isAutoRob) then
             pcall(function() tw:Cancel() end)
+            if ActiveTween == tw then
+                ActiveTween = nil
+            end
             return false
         end
         task.wait(0.04)
+    end
+    if ActiveTween == tw then
+        ActiveTween = nil
+    end
+    return not H4MExt.shouldAbortTravel(sessionId, isAutoRob)
+end
+
+function H4MExt.executeInstantSnap(char, hum, root, targetCF)
+    SuppressFallUntil = os.clock() + 1.25
+    local carModel, seat = getSeatedCar(char)
+    if carModel and seat then
+        local carRoot = carModel:FindFirstChild("Chassis") or carModel.PrimaryPart or seat
+        pcall(function()
+            carRoot.AssemblyLinearVelocity = Vector3.zero
+            carRoot.AssemblyAngularVelocity = Vector3.zero
+        end)
+        pcall(function()
+            carModel:PivotTo(targetCF + Vector3.new(0, 2, 0))
+        end)
+        RunService.Heartbeat:Wait()
+        if carRoot and carRoot.Parent then
+            pcall(function()
+                carRoot.AssemblyLinearVelocity = Vector3.zero
+                carRoot.AssemblyAngularVelocity = Vector3.zero
+            end)
+        end
+        return true
+    end
+
+    pcall(hum.SetStateEnabled, hum, Enum.HumanoidStateType.FallingDown, false)
+    pcall(hum.SetStateEnabled, hum, Enum.HumanoidStateType.Ragdoll, false)
+    pcall(function()
+        hum:MoveTo(targetCF.Position)
+        root.AssemblyLinearVelocity = Vector3.zero
+        root.AssemblyAngularVelocity = Vector3.zero
+        root.CFrame = targetCF
+    end)
+    RunService.Heartbeat:Wait()
+    if root and root.Parent then
+        pcall(function()
+            root.AssemblyLinearVelocity = Vector3.zero
+            root.AssemblyAngularVelocity = Vector3.zero
+            root.CFrame = targetCF
+        end)
+    end
+    if not Config.AntiRagdoll and hum and hum.Parent then
+        task.delay(0.6, function()
+            if hum and hum.Parent and not Config.AntiRagdoll then
+                pcall(hum.SetStateEnabled, hum, Enum.HumanoidStateType.FallingDown, true)
+                pcall(hum.SetStateEnabled, hum, Enum.HumanoidStateType.Ragdoll, true)
+            end
+        end)
     end
     return true
 end
@@ -998,14 +1122,25 @@ local function travelToCFrame(targetCF, isAutoRob)
         return false
     end
 
+    H4MExt.TeleportSessionId += 1
+    local mySession = H4MExt.TeleportSessionId
+    IsTeleporting = true
+
+    local function finish(ok)
+        if mySession == H4MExt.TeleportSessionId then
+            IsTeleporting = false
+        end
+        return ok
+    end
+
     if Config.TravelMode == "Instant" then
-        root.CFrame = targetCF
-        return true
+        local ok = H4MExt.executeInstantSnap(char, hum, root, targetCF)
+        return finish(ok and not H4MExt.shouldAbortTravel(mySession, isAutoRob))
     end
 
     local dist = (root.Position - targetCF.Position).Magnitude
     if dist <= 5 then
-        return true
+        return finish(true)
     end
 
     if Config.TravelMode == "Safe Path" then
@@ -1021,8 +1156,9 @@ local function travelToCFrame(targetCF, isAutoRob)
         if ok and path.Status == Enum.PathStatus.Success then
             local waypoints = path:GetWaypoints()
             for _, wp in ipairs(waypoints) do
-                if isAutoRob and not Config.AutoRobEnabled then
-                    return false
+                if H4MExt.shouldAbortTravel(mySession, isAutoRob) then
+                    pcall(function() hum:MoveTo(root.Position) end)
+                    return finish(false)
                 end
                 if wp.Action == Enum.PathWaypointAction.Jump then
                     hum.Jump = true
@@ -1031,8 +1167,9 @@ local function travelToCFrame(targetCF, isAutoRob)
                 hum:MoveTo(wp.Position)
                 local t0 = os.clock()
                 while (os.clock() - t0) < 2.5 and root.Parent do
-                    if isAutoRob and not Config.AutoRobEnabled then
-                        return false
+                    if H4MExt.shouldAbortTravel(mySession, isAutoRob) then
+                        pcall(function() hum:MoveTo(root.Position) end)
+                        return finish(false)
                     end
                     if (root.Position - wp.Position).Magnitude < 4.5 then
                         break
@@ -1040,35 +1177,36 @@ local function travelToCFrame(targetCF, isAutoRob)
                     task.wait(0.05)
                 end
             end
-            return true
+            return finish(true)
         else
             openNearbyDoors(root.Position, 14)
             hum:MoveTo(targetCF.Position)
             local t0 = os.clock()
             while (os.clock() - t0) < 5 and root.Parent do
-                if isAutoRob and not Config.AutoRobEnabled then
-                    return false
+                if H4MExt.shouldAbortTravel(mySession, isAutoRob) then
+                    pcall(function() hum:MoveTo(root.Position) end)
+                    return finish(false)
                 end
                 if (root.Position - targetCF.Position).Magnitude < 6 then
-                    return true
+                    return finish(true)
                 end
                 task.wait(0.08)
             end
-            return (root.Position - targetCF.Position).Magnitude < 8
+            return finish((root.Position - targetCF.Position).Magnitude < 8)
         end
     end
 
     local safeSpeed = math.max(Config.TravelSpeed, 16)
     if dist > 45 then
         local skyY = math.max(root.Position.Y, targetCF.Position.Y) + 45
-        if not tweenSingleLeg(root, CFrame.new(root.Position.X, skyY, root.Position.Z), safeSpeed, isAutoRob) then
-            return false
+        if not tweenSingleLeg(root, CFrame.new(root.Position.X, skyY, root.Position.Z), safeSpeed, isAutoRob, mySession) then
+            return finish(false)
         end
-        if not tweenSingleLeg(root, CFrame.new(targetCF.Position.X, skyY, targetCF.Position.Z), safeSpeed, isAutoRob) then
-            return false
+        if not tweenSingleLeg(root, CFrame.new(targetCF.Position.X, skyY, targetCF.Position.Z), safeSpeed, isAutoRob, mySession) then
+            return finish(false)
         end
     end
-    return tweenSingleLeg(root, targetCF, safeSpeed, isAutoRob)
+    return finish(tweenSingleLeg(root, targetCF, safeSpeed, isAutoRob, mySession))
 end
 
 local function getPlaceKind()
@@ -1370,6 +1508,81 @@ local function teleportToLandmark(landmark)
     task.spawn(function()
         travelToCFrame(CFrame.new(chosen.X, y, chosen.Z), false)
     end)
+end
+
+--// Escape & Quick Evade Helpers
+
+function H4MExt.escapeToNearestHide(silent)
+    local char = LocalPlayer.Character
+    local root = char and char:FindFirstChild("HumanoidRootPart")
+    if not root then return false end
+
+    local bestObj, bestPos, bestDist = nil, nil, math.huge
+    for _, hideObj in ipairs(CollectionService:GetTagged("RRHideObject")) do
+        local pos = getWorldPos(hideObj)
+        if pos then
+            local d = (pos - root.Position).Magnitude
+            if d < bestDist then
+                bestDist = d
+                bestObj = hideObj
+                bestPos = pos
+            end
+        end
+    end
+
+    if not bestPos then
+        if not silent and ToastFn then
+            ToastFn("No hide object found nearby!", Color3.fromRGB(251, 113, 133))
+        end
+        return false
+    end
+
+    if not silent and ToastFn then
+        ToastFn(string.format("Escape -> Hide (%dm)", math.round(bestDist)), Color3.fromRGB(74, 222, 128))
+    end
+    task.spawn(function()
+        local ok = travelToCFrame(CFrame.new(bestPos + Vector3.new(0, 2, 0)), false)
+        if ok and bestObj and typeof(fireproximityprompt) == "function" then
+            local pr = bestObj:FindFirstChildWhichIsA("ProximityPrompt", true)
+            if pr and pr.Enabled then
+                pcall(fireproximityprompt, pr)
+            end
+        end
+    end)
+    return true
+end
+
+function H4MExt.escapeUpwardSky(silent)
+    local char = LocalPlayer.Character
+    local root = char and char:FindFirstChild("HumanoidRootPart")
+    if not root then return false end
+    local goalCF = CFrame.new(root.Position + Vector3.new(0, 55, 0))
+    if not silent and ToastFn then
+        ToastFn("Escape -> Sky (+55 st)", Color3.fromRGB(56, 189, 248))
+    end
+    task.spawn(function()
+        travelToCFrame(goalCF, false)
+    end)
+    return true
+end
+
+function H4MExt.triggerPanicEscape(methodOverride, silent)
+    local method = methodOverride or Config.EscapeMethod or "Nearest Hide"
+    if method == "Nearest Hide" then
+        if not H4MExt.escapeToNearestHide(silent) then
+            return H4MExt.escapeUpwardSky(silent)
+        end
+        return true
+    elseif method == "Roof / Sky" then
+        return H4MExt.escapeUpwardSky(silent)
+    elseif method == "Owned Car" then
+        teleportToMyCar()
+        return true
+    elseif method == "Fence / Safe" then
+        teleportToMarker({ "Fence", "FenceTruck", "CashPile" }, "Escape -> Fence")
+        return true
+    end
+    return false
 end
 
 local function breakNearbyAlarms(radius, silent)
@@ -2328,58 +2541,108 @@ local function isTargetDamageable(player, char, hum, localRole, role, nowServer)
     return isRoleAllowedForAim(role)
 end
 
-local function findBestAimTarget(mousePos)
+function H4MExt.evaluateAimCandidate(player, cam, camPos, eyePos, mousePos, localRole, nowServer, stickyMode)
+    if not player or player == LocalPlayer or player.Parent ~= Players then
+        return nil
+    end
+    local role = getPlayerRole(player)
+    local char = player.Character
+    local hum = char and char:FindFirstChildOfClass("Humanoid")
+    if not isTargetDamageable(player, char, hum, localRole, role, nowServer) then
+        return nil
+    end
+    local part, seatedCar = getAimPart(char, hum, eyePos)
+    if not part then
+        return nil
+    end
+    local charDist = (part.Position - eyePos).Magnitude
+    local worldDist = (part.Position - camPos).Magnitude
+    if worldDist > Config.AimMaxDistance then
+        return nil
+    end
+    local isCloseBypass = Config.CloseRangeLock and (charDist <= Config.CloseRangeDist)
+    local screenPos, onScreen = cam:WorldToViewportPoint(part.Position)
+    local inFront = onScreen and screenPos.Z > 0
+    if not inFront and not isCloseBypass then
+        return nil
+    end
+    local cursorDist = inFront
+        and (Vector2.new(screenPos.X, screenPos.Y) - mousePos).Magnitude
+        or Config.FovRadius
+    if not stickyMode and cursorDist > Config.FovRadius and not isCloseBypass then
+        return nil
+    end
+    if not hasLineOfSight(camPos, part, char, seatedCar, eyePos) then
+        return nil
+    end
+    local score = isCloseBypass and (charDist * 0.5) or cursorDist
+    return part, char, seatedCar, score
+end
+
+local function findBestAimTarget(mousePos, allowSticky)
     local cam = workspace.CurrentCamera
     if not cam then
         return nil, nil, nil
     end
     local localRole = getPlayerRole(LocalPlayer)
     local nowServer = workspace:GetServerTimeNow()
-    local bestPart, bestChar, bestCar = nil, nil, nil
-    local bestScore = math.huge
     local camPos = cam.CFrame.Position
     local eyePos = getShooterEyePos()
 
-    for _, player in ipairs(Players:GetPlayers()) do
-        if player ~= LocalPlayer then
-            local role = getPlayerRole(player)
-            local char = player.Character
-            local hum = char and char:FindFirstChildOfClass("Humanoid")
-            if isTargetDamageable(player, char, hum, localRole, role, nowServer) then
-                local part, seatedCar = getAimPart(char, hum, eyePos)
-                if part then
-                    local charDist = (part.Position - eyePos).Magnitude
-                    local worldDist = (part.Position - camPos).Magnitude
-                    if worldDist <= Config.AimMaxDistance then
-                        local isCloseBypass = Config.CloseRangeLock and (charDist <= Config.CloseRangeDist)
-                        local screenPos, onScreen = cam:WorldToViewportPoint(part.Position)
-                        if (onScreen and screenPos.Z > 0) or isCloseBypass then
-                            local cursorDist = (onScreen and screenPos.Z > 0)
-                                and (Vector2.new(screenPos.X, screenPos.Y) - mousePos).Magnitude
-                                or Config.FovRadius
-                            if cursorDist <= Config.FovRadius or isCloseBypass then
-                                local score = isCloseBypass and (charDist * 0.5) or cursorDist
-                                if score < bestScore and hasLineOfSight(camPos, part, char, seatedCar, eyePos) then
-                                    bestScore = score
-                                    bestPart = part
-                                    bestChar = char
-                                    bestCar = seatedCar
-                                end
-                            end
-                        end
-                    end
-                end
-            end
+    if allowSticky and H4MExt.LockedTargetPlayer then
+        local sPart, sChar, sCar = H4MExt.evaluateAimCandidate(H4MExt.LockedTargetPlayer, cam, camPos, eyePos, mousePos, localRole, nowServer, true)
+        if sPart then
+            return sPart, sChar, sCar
         end
+        LockedTargetPlayer = nil
+    end
+
+    local bestPlayer, bestPart, bestChar, bestCar = nil, nil, nil, nil
+    local bestScore = math.huge
+
+    for _, player in ipairs(Players:GetPlayers()) do
+        local part, char, seatedCar, score = H4MExt.evaluateAimCandidate(player, cam, camPos, eyePos, mousePos, localRole, nowServer, false)
+        if part and score < bestScore then
+            bestScore = score
+            bestPlayer = player
+            bestPart = part
+            bestChar = char
+            bestCar = seatedCar
+        end
+    end
+
+    if allowSticky and bestPlayer then
+        LockedTargetPlayer = bestPlayer
     end
     return bestPart, bestChar, bestCar
 end
 
--- SPINBOT: rotasi body + kamera, gak nge-lag, toggle Z
-local SpinbotState = { active = false, speed = 28, angle = 0, conn = nil }
+--// Spinbot (Anti-Aim with Snap-on-Shot so bullets & glass hits register)
+local SpinbotState = { active = false, angle = 0, conn = nil, savedHum = nil, isFiringUntil = 0 }
+
+function H4MExt.alignCharacterForShot(lookPosOrDir, isDir)
+    local char = LocalPlayer.Character
+    local root = char and char:FindFirstChild("HumanoidRootPart")
+    if not root then return end
+    local flatDir
+    if isDir then
+        flatDir = Vector3.new(lookPosOrDir.X, 0, lookPosOrDir.Z)
+    else
+        local d = lookPosOrDir - root.Position
+        flatDir = Vector3.new(d.X, 0, d.Z)
+    end
+    if flatDir.Magnitude > 0.01 then
+        root.CFrame = CFrame.lookAt(root.Position, root.Position + flatDir.Unit)
+    end
+end
 
 local function stopSpinbot()
     SpinbotState.active = false
+    SpinbotState.isFiringUntil = 0
+    if SpinbotState.savedHum and SpinbotState.savedHum.Parent then
+        pcall(function() SpinbotState.savedHum.AutoRotate = true end)
+    end
+    SpinbotState.savedHum = nil
     if SpinbotState.conn then
         pcall(function() SpinbotState.conn:Disconnect() end)
         SpinbotState.conn = nil
@@ -2390,36 +2653,53 @@ local function startSpinbot()
     if SpinbotState.active then return end
     SpinbotState.active = true
     SpinbotState.conn = RunService.RenderStepped:Connect(function(dt)
-        if not ScriptAlive or not SpinbotState.active then
+        if not ScriptAlive or not SpinbotState.active or not Config.SpinbotEnabled then
             stopSpinbot()
             return
         end
         local char = LocalPlayer.Character
+        local hum = char and char:FindFirstChildOfClass("Humanoid")
         local root = char and char:FindFirstChild("HumanoidRootPart")
-        if not root then return end
+        if not (root and hum) or hum.Health <= 0 or hum.SeatPart then
+            return
+        end
 
-        SpinbotState.angle = (SpinbotState.angle + SpinbotState.speed * dt) % (math.pi * 2)
-        root.CFrame = CFrame.new(root.Position) * CFrame.Angles(0, SpinbotState.angle, 0)
+        if hum.AutoRotate then
+            hum.AutoRotate = false
+            SpinbotState.savedHum = hum
+        end
 
         local cam = workspace.CurrentCamera
-        if cam then
+        local shootingNow = os.clock() < SpinbotState.isFiringUntil
+            or (not Config.MenuOpen and UserInputService:IsMouseButtonPressed(Enum.UserInputType.MouseButton1))
+
+        if shootingNow then
+            if cam then
+                H4MExt.alignCharacterForShot(cam.CFrame.LookVector, true)
+            end
+            return
+        end
+
+        local spd = tonumber(Config.SpinbotSpeed) or 28
+        SpinbotState.angle = (SpinbotState.angle + spd * (dt or 0.016)) % (math.pi * 2)
+        root.CFrame = CFrame.new(root.Position) * CFrame.Angles(0, SpinbotState.angle, 0)
+
+        if Config.SpinbotSpinCamera and cam then
             local look = cam.CFrame.LookVector
             local flat = Vector3.new(look.X, 0, look.Z)
             flat = (flat.Magnitude > 0.01) and flat.Unit or Vector3.new(0, 0, -1)
-            local spun = (CFrame.Angles(0, SpinbotState.speed * dt, 0) * CFrame.new(Vector3.zero, flat)).LookVector
+            local spun = (CFrame.Angles(0, spd * (dt or 0.016), 0) * CFrame.new(Vector3.zero, flat)).LookVector
             cam.CFrame = CFrame.lookAt(cam.CFrame.Position, cam.CFrame.Position + spun)
         end
     end)
     table.insert(Connections, SpinbotState.conn)
 end
 
-local function toggleSpinbot()
-    if SpinbotState.active then
-        stopSpinbot()
-        if ToastFn then ToastFn("Spinbot OFF", Theme.AccentAmber) end
-    else
+function H4MExt.syncSpinbot()
+    if Config.SpinbotEnabled and ScriptAlive then
         startSpinbot()
-        if ToastFn then ToastFn("Spinbot ON (speed " .. SpinbotState.speed .. ")", Theme.AccentGreen) end
+    else
+        stopSpinbot()
     end
 end
 
@@ -2635,11 +2915,15 @@ local function installCombatHooks()
             if type(gf.computeShot) == "function" then
                 OriginalComputeShot = gf.computeShot
                 gf.computeShot = function(gunCfg, origin, isAiming, camCF, aimFlag, filterList)
-                    local aimbotLock = ScriptAlive
-                        and Config.AimbotEnabled
-                        and Config.AimMode == "Camera"
-                        and Config.Smoothness <= 0.01
-                        and isAimKeyDown()
+                    local bruteLock = ScriptAlive and Config.AimbotEnabled and isAimKeyDown()
+                    local silentLock = ScriptAlive and Config.SilentAimEnabled
+                    if silentLock and not bruteLock then
+                        local chance = math.clamp(tonumber(Config.SilentAimHitChance) or 100, 1, 100)
+                        if chance < 100 and math.random(1, 100) > chance then
+                            silentLock = false
+                        end
+                    end
+                    local aimbotLock = bruteLock or silentLock
                     local modifiedCF = camCF
                     local targetPos = nil
                     local targetChar = nil
@@ -2648,7 +2932,7 @@ local function installCombatHooks()
                     if aimbotLock and typeof(camCF) == "CFrame" then
                         local cam = workspace.CurrentCamera
                         local targetPart
-                        targetPart, targetChar, targetCar = cam and findBestAimTarget(getAimOrigin(cam))
+                        targetPart, targetChar, targetCar = cam and findBestAimTarget(getAimOrigin(cam), true)
                         if targetPart then
                             targetPos = getPredictedPosition(targetPart, targetChar)
                             if (targetPos - camCF.Position).Magnitude > 0.25 then
@@ -2657,38 +2941,33 @@ local function installCombatHooks()
                         end
                     end
 
+                    if ScriptAlive and SpinbotState.active then
+                        SpinbotState.isFiringUntil = os.clock() + 0.14
+                        if targetPos then
+                            H4MExt.alignCharacterForShot(targetPos, false)
+                        elseif typeof(modifiedCF) == "CFrame" then
+                            H4MExt.alignCharacterForShot(modifiedCF.LookVector, true)
+                        end
+                    end
+
                     local res = OriginalComputeShot(gunCfg, origin, isAiming, modifiedCF, aimFlag, filterList)
 
                     if aimbotLock and targetPos and type(res) == "table" and typeof(res.origin) == "Vector3" then
-                        local shotOrigin = res.inputOrigin or (res.origin + (res.inputDir or Vector3.new(0, 0, -1)) * (res.start or 0))
-                        local toTarget = targetPos - shotOrigin
                         local camToTarget = targetPos - res.origin
-                        if camToTarget:Dot(toTarget) <= 0 or toTarget.Magnitude < 1.0 then
-                            local fallbackOrigin = nil
-                            if typeof(origin) == "Vector3" and type(gf.tripod) == "function" and type(gf.lerpTri) == "function"
-                                and type(gunCfg) == "table" and type(gunCfg.rr) == "table" and type(gunCfg.rr.shotPos) == "table" then
-                                local okTri, _, triPos = pcall(gf.tripod, origin, modifiedCF.LookVector, gf.lerpTri(gunCfg.rr.shotPos.stand, gunCfg.rr.shotPos.crouch, isAiming or 0))
-                                if okTri and typeof(triPos) == "Vector3" then
-                                    fallbackOrigin = triPos
-                                end
-                            end
-                            shotOrigin = fallbackOrigin or getShooterEyePos()
-                            res.origin = shotOrigin
-                            res.inputOrigin = shotOrigin
-                            res.start = 0
-                            toTarget = targetPos - shotOrigin
-                        end
-                        local resolvedDir = (toTarget.Magnitude > 0.05) and toTarget.Unit or res.inputDir
+                        local camDist = camToTarget.Magnitude
+                        local resolvedDir = (camDist > 0.05) and camToTarget.Unit or res.inputDir
                         if typeof(resolvedDir) == "Vector3" then
+                            local origStart = tonumber(res.start) or 0
+                            local safeStart = math.min(origStart, math.max(0, camDist - 0.75))
+                            res.start = safeStart
+                            res.inputOrigin = res.origin + resolvedDir * safeStart
                             res.inputDir = resolvedDir
-                            if Config.NoRecoilSpread then
-                                res.dir = resolvedDir
-                                res.spreadX = 0
-                                res.spreadY = 0
-                                if type(res.pellets) == "table" then
-                                    for i = 1, #res.pellets do
-                                        res.pellets[i] = resolvedDir
-                                    end
+                            res.dir = resolvedDir
+                            res.spreadX = 0
+                            res.spreadY = 0
+                            if type(res.pellets) == "table" then
+                                for i = 1, #res.pellets do
+                                    res.pellets[i] = resolvedDir
                                 end
                             end
                         end
@@ -2723,7 +3002,7 @@ local function installCombatHooks()
             return hookmetamethod(game, "__namecall", newcclosure(function(self, ...)
                 local method = getnamecallmethod()
                 if ScriptAlive and not checkcaller() and method == "FireServer" then
-                    if fallRemote and self == fallRemote and (Config.NoFallDamage or Config.AntiRagdoll or Config.NoclipEnabled or Config.CarFlyEnabled) then
+                    if fallRemote and self == fallRemote and (H4MExt.IsTeleporting or os.clock() < H4MExt.SuppressFallUntil or Config.NoFallDamage or Config.AntiRagdoll or Config.NoclipEnabled or Config.CarFlyEnabled) then
                         return nil
                     end
                 end
@@ -4135,8 +4414,10 @@ local function buildUI()
     end
 
     --// 1. COMBAT & WEAPON MODS TAB
-    local aimMainCard = addGlassCategory("Aim", "Aimbot")
+    local aimMainCard = addGlassCategory("Aim", "Aimbot & Silent Aim")
     addToggle(aimMainCard, "Aim", "Enable Brutal Aimbot", "AimbotEnabled", Theme.Accent, "AimbotEnabled")
+    addToggle(aimMainCard, "Aim", "Enable Silent Aim (No Camera Snap)", "SilentAimEnabled", Theme.AccentPurple, "SilentAimEnabled")
+    addSlider(aimMainCard, "Aim", "Silent Aim Hit Chance", "SilentAimHitChance", 10, 100, 0, "%")
     addToggle(aimMainCard, "Aim", "Triggerbot (Auto-Shoot on Target)", "TriggerbotEnabled", Theme.AccentAmber)
     addToggle(aimMainCard, "Aim", "Close-Range Auto Lock (Bypass FOV)", "CloseRangeLock", Theme.AccentPurple)
     addSegmented(aimMainCard, "Aim", "Target Lock Part", "AimPart", { "Head", "Humanoid" }, "AimPart")
@@ -4173,6 +4454,11 @@ local function buildUI()
     addToggle(weaponModsCard, "Aim", "Instant Reload", "InstantReloadEnabled", Theme.AccentGreen, nil, applyWeaponMods)
     addToggle(weaponModsCard, "Aim", "Hitbox Expander (Enemy Root)", "HitboxExpander", Theme.AccentRed)
     addSlider(weaponModsCard, "Aim", "Hitbox Expand Size", "HitboxSize", 2, 16, 0, " st")
+
+    local spinbotCard = addGlassCategory("Aim", "Spinbot (Anti-Aim)")
+    addToggle(spinbotCard, "Aim", "Enable Spinbot", "SpinbotEnabled", Theme.AccentRed, "SpinbotEnabled", H4MExt.syncSpinbot)
+    addSlider(spinbotCard, "Aim", "Spinbot Speed", "SpinbotSpeed", 5, 60, 0, " rad/s")
+    addToggle(spinbotCard, "Aim", "Spin Camera With Body", "SpinbotSpinCamera", Theme.AccentAmber)
 
     local survivalCard = addGlassCategory("Aim", "Survival & Auto-Gear")
     addToggle(survivalCard, "Aim", "Auto Heal (Use Medkit Below HP)", "AutoHealEnabled", Theme.AccentGreen)
@@ -4249,6 +4535,9 @@ local function buildUI()
     addToggle(noclipCard, "Move", "Enable Car Noclip", "CarNoclipEnabled", Theme.AccentGreen, "CarNoclipEnabled")
 
     local playerMoveCard = addGlassCategory("Move", "Character Movement & Flight")
+    addToggle(playerMoveCard, "Move", "Platform / Ground Follow (Float Walk)", "GroundFollowEnabled", Theme.AccentGreen, "GroundFollowEnabled")
+    addSlider(playerMoveCard, "Move", "Ground Follow Float Height", "GroundFollowHeight", 1, 25, 1, " st")
+    addToggle(playerMoveCard, "Move", "Show Glass Platform Under Feet", "GroundFollowShowPlatform", Theme.AccentPurple)
     addToggle(playerMoveCard, "Move", "On-Foot Player Fly", "PlayerFlyEnabled", Theme.AccentPurple, "PlayerFlyEnabled")
     addSlider(playerMoveCard, "Move", "Player Fly Speed", "PlayerFlySpeed", 20, 150, 0, " st/s")
     addToggle(playerMoveCard, "Move", "Unlock Climbing Anywhere", "UnlockClimbing", Theme.AccentGreen)
@@ -4258,6 +4547,24 @@ local function buildUI()
     addSlider(playerMoveCard, "Move", "JumpPower", "JumpPowerValue", 50, 130, 0, "")
     addToggle(playerMoveCard, "Move", "Infinite Jump", "InfiniteJump", Theme.AccentPurple)
 
+    local escapeCard = addGlassCategory("Move", "Escape & Quick Evade")
+    addToggle(escapeCard, "Move", "Auto-Escape on Low HP", "AutoEscapeEnabled", Theme.AccentRed)
+    addSlider(escapeCard, "Move", "Auto-Escape HP Threshold", "AutoEscapeHp", 10, 80, 0, " HP")
+    addSegmented(escapeCard, "Move", "Escape Destination", "EscapeMethod", { "Nearest Hide", "Roof / Sky", "Owned Car", "Fence / Safe" })
+    addKeybindRow(escapeCard, "Move", "Panic Escape Hotkey", "PanicEscape")
+    addActionButton(escapeCard, "Move", "Panic Escape Now", Theme.AccentRed, function()
+        H4MExt.triggerPanicEscape(nil, false)
+    end)
+    addActionButton(escapeCard, "Move", "Escape -> Nearest Hide Spot", Theme.AccentGreen, function()
+        H4MExt.escapeToNearestHide(false)
+    end)
+    addActionButton(escapeCard, "Move", "Escape -> Sky (+55 st)", Theme.Accent, function()
+        H4MExt.escapeUpwardSky(false)
+    end)
+    addActionButton(escapeCard, "Move", "Stop Escape / Teleport", Theme.AccentRed, function()
+        H4MExt.stopTeleport(false)
+    end)
+
     local carFlyCard = addGlassCategory("Move", "Car Fly & Vehicle Tune")
     addToggle(carFlyCard, "Move", "Enable Car Fly", "CarFlyEnabled", Theme.AccentGreen, "CarFlyEnabled")
     addToggle(carFlyCard, "Move", "Auto Noclip While Car Flying", "CarFlyAutoNoclip", Theme.Accent)
@@ -4266,6 +4573,9 @@ local function buildUI()
     addSlider(carFlyCard, "Move", "Car Upgrade Level (Client)", "CarTuneLevel", 1, 25, 0, " lv")
     addActionButton(carFlyCard, "Move", "Flip / Unstuck Current Car", Theme.AccentGreen, flipCarUpright)
     addActionButton(carFlyCard, "Move", "Teleport to My Owned Car", Theme.AccentPurple, teleportToMyCar)
+    addActionButton(carFlyCard, "Move", "Stop Teleport", Theme.AccentRed, function()
+        H4MExt.stopTeleport(false)
+    end)
 
     local helpCard = addGlassCategory("Move", "RRACGuard & Anti-Ragdoll Notes")
     create("TextLabel", {
@@ -4298,7 +4608,14 @@ local function buildUI()
     end)
 
     local robMainCard = addGlassCategory("Rob", "Auto Rob & Alarms")
-    addToggle(robMainCard, "Rob", "Enable Auto Rob", "AutoRobEnabled", Theme.AccentGreen, "AutoRobEnabled")
+    addToggle(robMainCard, "Rob", "Enable Auto Rob", "AutoRobEnabled", Theme.AccentGreen, "AutoRobEnabled", function(val)
+        if not val then
+            H4MExt.stopTeleport(true)
+        end
+    end)
+    addActionButton(robMainCard, "Rob", "Stop Auto Rob & Teleport", Theme.AccentRed, function()
+        H4MExt.stopAutoRob(false)
+    end)
     addToggle(robMainCard, "Rob", "Instant ProximityPrompt (0s Hold)", "InstantPrompt", Theme.AccentAmber)
     addToggle(robMainCard, "Rob", "Auto Disable Nearby Alarm Boxes", "AutoDisableAlarms", Theme.AccentRed)
     addActionButton(robMainCard, "Rob", "Break Nearby Alarms Now (24 st)", Theme.AccentRed, function()
@@ -4328,6 +4645,10 @@ local function buildUI()
     local tpCard = addGlassCategory("Rob", "Quick Travel & Loot Teleport")
     addSegmented(tpCard, "Rob", "Travel Method (Safe Path = Anti-Lock)", "TravelMode", { "Safe Path", "Safe Arc", "Instant" })
     addSlider(tpCard, "Rob", "Safe Arc Speed (<= 28 Safe)", "TravelSpeed", 16, 200, 0, " st/s")
+    addKeybindRow(tpCard, "Rob", "Stop Teleport / Auto Rob Hotkey", "StopTeleport")
+    addActionButton(tpCard, "Rob", "Stop Active Teleport", Theme.AccentRed, function()
+        H4MExt.stopTeleport(false)
+    end)
     addActionButton(tpCard, "Rob", "Teleport to Selling (Fence / Exchanger)", Theme.AccentGreen, function()
         teleportToMarker({ "Fence", "FenceTruck", "CashPile" }, "Selling (Fence)")
     end)
@@ -4452,6 +4773,9 @@ local function buildUI()
             travelToCFrame(root.CFrame * CFrame.new(0, 3, 4), false)
         end)
     end)
+    addActionButton(playersCard, "Players", "Stop Teleport", Theme.AccentRed, function()
+        H4MExt.stopTeleport(false)
+    end)
     addActionButton(playersCard, "Players", "Spectate Selected / Stop Spectate", Theme.Accent, function()
         if SpectatingPlayer and (not SelectedTargetPlayer or SpectatingPlayer == SelectedTargetPlayer) then
             stopSpectate(false)
@@ -4482,6 +4806,9 @@ local function buildUI()
     end)
     addActionButton(landmarksCard, "Players", "TP: Duty Officer (Police)", RoleColors.Police, function()
         teleportToMarker({ "DutyOfficer" }, "Duty Officer")
+    end)
+    addActionButton(landmarksCard, "Players", "Stop Landmark Teleport", Theme.AccentRed, function()
+        H4MExt.stopTeleport(false)
     end)
 
     --// 6. CONFIGS, KEYS & UTILITY TAB
@@ -5006,6 +5333,13 @@ local function buildUI()
             updateCursorLock()
         elseif doesInputMatchBind(input, hk.AimbotEnabled) then
             toggleConfigWithToast("AimbotEnabled", "Brutal Aimbot")
+        elseif doesInputMatchBind(input, hk.SilentAimEnabled) then
+            toggleConfigWithToast("SilentAimEnabled", "Silent Aim")
+        elseif doesInputMatchBind(input, hk.SpinbotEnabled) then
+            toggleConfigWithToast("SpinbotEnabled", "Spinbot")
+            H4MExt.syncSpinbot()
+        elseif doesInputMatchBind(input, hk.PanicEscape) then
+            H4MExt.triggerPanicEscape(nil, false)
         elseif doesInputMatchBind(input, hk.AimPart) then
             Config.AimPart = (Config.AimPart == "Head") and "Humanoid" or "Head"
             if SegmentedRefreshers.AimPart then
@@ -5032,12 +5366,23 @@ local function buildUI()
             toggleConfigWithToast("NoclipEnabled", "Noclip")
         elseif doesInputMatchBind(input, hk.PlayerFlyEnabled) then
             toggleConfigWithToast("PlayerFlyEnabled", "Player Fly")
+        elseif doesInputMatchBind(input, hk.GroundFollowEnabled) then
+            toggleConfigWithToast("GroundFollowEnabled", "Ground Follow")
         elseif doesInputMatchBind(input, hk.CarNoclipEnabled) then
             toggleConfigWithToast("CarNoclipEnabled", "Car Noclip")
         elseif doesInputMatchBind(input, hk.CarFlyEnabled) then
             toggleConfigWithToast("CarFlyEnabled", "Car Fly")
         elseif doesInputMatchBind(input, hk.AutoRobEnabled) then
             toggleConfigWithToast("AutoRobEnabled", "Auto Rob")
+            if not Config.AutoRobEnabled then
+                H4MExt.stopTeleport(true)
+            end
+        elseif doesInputMatchBind(input, hk.StopTeleport) then
+            if Config.AutoRobEnabled then
+                H4MExt.stopAutoRob(false)
+            else
+                H4MExt.stopTeleport(false)
+            end
         end
     end))
 
@@ -5437,7 +5782,7 @@ local function startLoops()
             end
         end
 
-        local aimActive = Config.AimbotEnabled or Config.TriggerbotEnabled
+        local aimActive = Config.AimbotEnabled or Config.SilentAimEnabled or Config.TriggerbotEnabled
         local aimOrigin = getAimOrigin(cam)
         local previewTarget, previewChar = aimActive and findBestAimTarget(aimOrigin)
 
@@ -5592,9 +5937,11 @@ local function startLoops()
     -- Brutal Aimbot Camera/Mouse Loop (runs after CameraModule, before RRCombat)
     local function runBrutalAimbot(dt, isPostCombat)
         if not Config.AimbotEnabled or IsDraggingUI or UserInputService:GetFocusedTextBox() then
+            LockedTargetPlayer = nil
             return
         end
         if not isAimKeyDown() then
+            LockedTargetPlayer = nil
             return
         end
         if Config.AimMode == "Mouse" and (isPostCombat or (Config.MenuOpen and not Config.Minimized)) then
@@ -5608,7 +5955,7 @@ local function startLoops()
             return
         end
         local aimOrigin = getAimOrigin(cam)
-        local targetPart, targetChar = findBestAimTarget(aimOrigin)
+        local targetPart, targetChar = findBestAimTarget(aimOrigin, true)
         if not targetPart then
             return
         end
@@ -5635,7 +5982,7 @@ local function startLoops()
         end
     end
 
-    RunService:BindToRenderStep("H4MHubAimbotCam", Enum.RenderPriority.Camera.Value, function(dt)
+    RunService:BindToRenderStep("H4MHubAimbotCam", Enum.RenderPriority.Camera.Value + 1, function(dt)
         runBrutalAimbot(dt, false)
     end)
     RunService:BindToRenderStep("H4MHubAimbot", Enum.RenderPriority.Last.Value + 50, function(dt)
@@ -5653,6 +6000,65 @@ local function startLoops()
 
     --// Anti-Ragdoll (Anti-Knock / Tumble / Physics / Fall / BallSocket)
     local lastUpSignalAt = 0
+    local function restoreAntiRagdollCarParts()
+        for part, orig in pairs(H4MExt.SavedAntiRagdollCarParts) do
+            if typeof(part) == "Instance" and part.Parent then
+                pcall(function()
+                    part.CanCollide = orig.CanCollide
+                    part.CanTouch = orig.CanTouch
+                end)
+            end
+            H4MExt.SavedAntiRagdollCarParts[part] = nil
+        end
+    end
+
+    local function syncAntiCarHitCollision(char, hum, root)
+        if not (Config.AntiRagdoll and char and hum and root and not hum.SeatPart) then
+            if next(H4MExt.SavedAntiRagdollCarParts) ~= nil then
+                restoreAntiRagdollCarParts()
+            end
+            return
+        end
+
+        local carsFolder = workspace:FindFirstChild("Cars")
+        local activeCarParts = {}
+        if carsFolder then
+            local myPos = root.Position
+            for _, car in ipairs(carsFolder:GetChildren()) do
+                local ref = car:FindFirstChild("Chassis") or car.PrimaryPart or car:FindFirstChildWhichIsA("BasePart")
+                if ref and (ref.Position - myPos).Magnitude <= 35 then
+                    for _, desc in ipairs(car:GetDescendants()) do
+                        if desc:IsA("BasePart") and (desc.CanCollide or desc.CanTouch) then
+                            if H4MExt.SavedAntiRagdollCarParts[desc] == nil then
+                                H4MExt.SavedAntiRagdollCarParts[desc] = {
+                                    CanCollide = desc.CanCollide,
+                                    CanTouch = desc.CanTouch,
+                                }
+                            end
+                            activeCarParts[desc] = true
+                            if desc.CanCollide then desc.CanCollide = false end
+                            if desc.CanTouch then desc.CanTouch = false end
+                        elseif H4MExt.SavedAntiRagdollCarParts[desc] ~= nil then
+                            activeCarParts[desc] = true
+                        end
+                    end
+                end
+            end
+        end
+
+        for part, orig in pairs(H4MExt.SavedAntiRagdollCarParts) do
+            if not activeCarParts[part] then
+                if typeof(part) == "Instance" and part.Parent then
+                    pcall(function()
+                        part.CanCollide = orig.CanCollide
+                        part.CanTouch = orig.CanTouch
+                    end)
+                end
+                H4MExt.SavedAntiRagdollCarParts[part] = nil
+            end
+        end
+    end
+
     local function restoreAntiRagdoll()
         for hum in pairs(SavedRagdollHumanoids) do
             if typeof(hum) == "Instance" and hum.Parent then
@@ -5663,11 +6069,12 @@ local function startLoops()
             end
             SavedRagdollHumanoids[hum] = nil
         end
+        restoreAntiRagdollCarParts()
     end
 
     local function applyAntiRagdollStep(char, hum, root)
         if not Config.AntiRagdoll then
-            if next(SavedRagdollHumanoids) ~= nil then
+            if next(SavedRagdollHumanoids) ~= nil or next(H4MExt.SavedAntiRagdollCarParts) ~= nil then
                 restoreAntiRagdoll()
             end
             return
@@ -5683,6 +6090,8 @@ local function startLoops()
         pcall(hum.SetStateEnabled, hum, Enum.HumanoidStateType.GettingUp, true)
         pcall(hum.SetStateEnabled, hum, Enum.HumanoidStateType.Jumping, true)
 
+        syncAntiCarHitCollision(char, hum, root)
+
         if not hum.SeatPart and not Config.PlayerFlyEnabled and hum.PlatformStand then
             hum.PlatformStand = false
         end
@@ -5696,7 +6105,7 @@ local function startLoops()
                 or st == Enum.HumanoidStateType.PlatformStanding then
                 pcall(hum.ChangeState, hum, Enum.HumanoidStateType.Running)
             end
-            if not hum.AutoRotate then
+            if not Config.SpinbotEnabled and not hum.AutoRotate then
                 hum.AutoRotate = true
             end
 
@@ -5704,6 +6113,10 @@ local function startLoops()
                 if desc:IsA("Motor6D") and not desc.Enabled then
                     desc.Enabled = true
                 elseif desc:IsA("BallSocketConstraint") then
+                    pcall(function() desc:Destroy() end)
+                elseif (desc:IsA("BodyVelocity") or desc:IsA("BodyForce") or desc:IsA("BodyAngularVelocity")
+                    or desc:IsA("LinearVelocity") or desc:IsA("AngularVelocity"))
+                    and string.sub(desc.Name, 1, 4) ~= "H4M_" then
                     pcall(function() desc:Destroy() end)
                 end
             end
@@ -5721,13 +6134,23 @@ local function startLoops()
                 end
             end
 
-            if root and root:IsA("BasePart") and root.CFrame.UpVector.Y < 0.75 then
-                local _, yaw, _ = root.CFrame:ToEulerAnglesYXZ()
-                root.CFrame = CFrame.new(root.Position) * CFrame.Angles(0, yaw, 0)
-                root.AssemblyAngularVelocity = Vector3.zero
+            if root and root:IsA("BasePart") then
+                if root.CFrame.UpVector.Y < 0.75 then
+                    local _, yaw, _ = root.CFrame:ToEulerAnglesYXZ()
+                    root.CFrame = CFrame.new(root.Position) * CFrame.Angles(0, yaw, 0)
+                    root.AssemblyAngularVelocity = Vector3.zero
+                elseif root.AssemblyAngularVelocity.Magnitude > 4 then
+                    root.AssemblyAngularVelocity = Vector3.zero
+                end
+                if (rrState == "Tumble" or rrState == "Knocked") and not Config.PlayerFlyEnabled then
+                    local v = root.AssemblyLinearVelocity
+                    if Vector3.new(v.X, 0, v.Z).Magnitude > (hum.WalkSpeed + 12) then
+                        root.AssemblyLinearVelocity = Vector3.new(0, math.min(v.Y, 0), 0)
+                    end
+                end
             end
 
-            if (rrState == "Tumble" or rrState == "Knocked") and (os.clock() - lastUpSignalAt) >= 0.25 then
+            if (rrState == "Tumble" or rrState == "Knocked") and (os.clock() - lastUpSignalAt) >= 0.08 then
                 lastUpSignalAt = os.clock()
                 local charFolder = ReplicatedStorage:FindFirstChild("RobRushCharacter")
                 local charEv = charFolder and charFolder:FindFirstChild("CharacterEvent")
@@ -5738,7 +6161,7 @@ local function startLoops()
         end
     end
 
-    --// Root-Bypass Noclip (Preserves CanTouch & CollisionGroup, pure CanCollide = false)
+    --// Anti-AC World-Obstacle Noclip (never mutates character CanCollide, keeps floor solid)
     local function applyNoclipToModel(model)
         for _, desc in ipairs(model:GetDescendants()) do
             if desc:IsA("BasePart") then
@@ -5764,6 +6187,60 @@ local function startLoops()
         end
     end
 
+    local function restoreAllWorldNoclip()
+        for part, orig in pairs(H4MExt.SavedWorldCanCollide) do
+            if typeof(part) == "Instance" and part.Parent then
+                pcall(function() part.CanCollide = orig end)
+            end
+            H4MExt.SavedWorldCanCollide[part] = nil
+        end
+    end
+
+    local noclipOverlapParams = OverlapParams.new()
+    noclipOverlapParams.FilterType = Enum.RaycastFilterType.Exclude
+    noclipOverlapParams.MaxParts = 64
+
+    local function applyWorldObstacleNoclip(char, root, carModel)
+        local filter = { char }
+        if carModel then
+            table.insert(filter, carModel)
+        end
+        noclipOverlapParams.FilterDescendantsInstances = filter
+
+        local boxCF = CFrame.new(root.Position + Vector3.new(0, 0.9, 0))
+        local boxSize = Vector3.new(5.5, 4.6, 5.5)
+        local nearby = workspace:GetPartBoundsInBox(boxCF, boxSize, noclipOverlapParams)
+        local activeSet = {}
+        local floorCutoffY = root.Position.Y - 2.35
+
+        for _, part in ipairs(nearby) do
+            if part:IsA("BasePart") and not part:IsA("Terrain") then
+                local topY = part.Position.Y + (part.Size.Y * 0.5)
+                -- Keep floor/ground beneath feet solid unless player is actively moving down or flying
+                if topY > floorCutoffY or Config.PlayerFlyEnabled then
+                    if H4MExt.SavedWorldCanCollide[part] ~= nil or part.CanCollide then
+                        activeSet[part] = true
+                        if H4MExt.SavedWorldCanCollide[part] == nil then
+                            H4MExt.SavedWorldCanCollide[part] = part.CanCollide
+                        end
+                        if part.CanCollide then
+                            part.CanCollide = false
+                        end
+                    end
+                end
+            end
+        end
+
+        for part, orig in pairs(H4MExt.SavedWorldCanCollide) do
+            if not activeSet[part] then
+                if typeof(part) == "Instance" and part.Parent then
+                    pcall(function() part.CanCollide = orig end)
+                end
+                H4MExt.SavedWorldCanCollide[part] = nil
+            end
+        end
+    end
+
     local function enforceNoclipStep()
         local char = LocalPlayer.Character
         local hum = char and char:FindFirstChildOfClass("Humanoid")
@@ -5773,10 +6250,9 @@ local function startLoops()
         local carModel = getSeatedCar(char)
         local shouldNoclipChar = Config.NoclipEnabled or (Config.AutoRobEnabled and Config.TravelMode ~= "Safe Path")
         local shouldNoclipCar = Config.CarNoclipEnabled
-            or Config.NoclipEnabled
             or (Config.CarFlyEnabled and Config.CarFlyAutoNoclip)
 
-        if ActiveNoclipChar and (ActiveNoclipChar ~= char or not shouldNoclipChar) then
+        if ActiveNoclipChar then
             restoreNoclipForModel(ActiveNoclipChar)
             ActiveNoclipChar = nil
         end
@@ -5785,10 +6261,12 @@ local function startLoops()
             ActiveNoclipCar = nil
         end
 
-        if shouldNoclipChar and char then
-            ActiveNoclipChar = char
-            applyNoclipToModel(char)
+        if shouldNoclipChar and char and root then
+            applyWorldObstacleNoclip(char, root, carModel)
+        elseif next(H4MExt.SavedWorldCanCollide) ~= nil then
+            restoreAllWorldNoclip()
         end
+
         if shouldNoclipCar and carModel then
             ActiveNoclipCar = carModel
             applyNoclipToModel(carModel)
@@ -5820,6 +6298,76 @@ local function startLoops()
             pcall(function() PlayerFlyState.hum.PlatformStand = false end)
         end
         PlayerFlyState = {}
+    end
+
+    local function destroyH4MExt.GroundFollowPlatform()
+        if H4MExt.GroundFollowPlatform then
+            pcall(function() H4MExt.GroundFollowPlatform:Destroy() end)
+            GroundFollowPlatform = nil
+        end
+        GroundFollowLastY = nil
+    end
+
+    local groundFollowRayParams = RaycastParams.new()
+    groundFollowRayParams.FilterType = Enum.RaycastFilterType.Exclude
+    groundFollowRayParams.IgnoreWater = false
+
+    local function updateH4MExt.GroundFollowPlatform(char, hum, root, dt)
+        if not Config.GroundFollowEnabled or not (char and hum and root) or hum.Health <= 0 or hum.SeatPart or Config.PlayerFlyEnabled then
+            if H4MExt.GroundFollowPlatform then
+                destroyH4MExt.GroundFollowPlatform()
+            end
+            return
+        end
+
+        local justCreated = false
+        if not (H4MExt.GroundFollowPlatform and H4MExt.GroundFollowPlatform.Parent) then
+            GroundFollowPlatform = Instance.new("Part")
+            H4MExt.GroundFollowPlatform.Name = "H4M_H4MExt.GroundFollowPlatform"
+            H4MExt.GroundFollowPlatform.Anchored = true
+            H4MExt.GroundFollowPlatform.CanCollide = true
+            H4MExt.GroundFollowPlatform.CanTouch = false
+            H4MExt.GroundFollowPlatform.CanQuery = false
+            H4MExt.GroundFollowPlatform.Size = Vector3.new(10, 1, 10)
+            H4MExt.GroundFollowPlatform.Material = Enum.Material.ForceField
+            H4MExt.GroundFollowPlatform.Color = Theme.AccentPurple
+            H4MExt.GroundFollowPlatform.CastShadow = false
+            H4MExt.GroundFollowPlatform.Parent = workspace
+            justCreated = true
+        end
+
+        H4MExt.GroundFollowPlatform.Transparency = Config.GroundFollowShowPlatform and 0.62 or 1
+
+        local filter = { char, H4MExt.GroundFollowPlatform }
+        groundFollowRayParams.FilterDescendantsInstances = filter
+        local rayOrigin = root.Position + Vector3.new(0, 2.5, 0)
+        local result = workspace:Raycast(rayOrigin, Vector3.new(0, -180, 0), groundFollowRayParams)
+
+        local groundY
+        if result then
+            groundY = result.Position.Y
+        else
+            groundY = root.Position.Y - 3 - Config.GroundFollowHeight
+        end
+
+        local floatHeight = math.clamp(tonumber(Config.GroundFollowHeight) or 3.5, 0.5, 30)
+        local desiredTopY = groundY + floatHeight
+
+        if justCreated or not H4MExt.GroundFollowLastY then
+            GroundFollowLastY = desiredTopY
+            if root.Position.Y < desiredTopY + 2.8 then
+                root.CFrame = CFrame.new(root.Position.X, desiredTopY + 3.2, root.Position.Z) * (root.CFrame - root.CFrame.Position)
+            end
+        else
+            local alpha = math.clamp((dt or 0.016) * 14, 0.12, 1)
+            if desiredTopY > H4MExt.GroundFollowLastY then
+                GroundFollowLastY = H4MExt.GroundFollowLastY + (desiredTopY - H4MExt.GroundFollowLastY) * math.clamp(alpha * 1.4, 0.2, 1)
+            else
+                GroundFollowLastY = H4MExt.GroundFollowLastY + (desiredTopY - H4MExt.GroundFollowLastY) * alpha
+            end
+        end
+
+        H4MExt.GroundFollowPlatform.CFrame = CFrame.new(root.Position.X, H4MExt.GroundFollowLastY - 0.5, root.Position.Z)
     end
 
     local function getCameraMoveVector()
@@ -5874,6 +6422,16 @@ local function startLoops()
             local flash = pg:FindFirstChild("RRFlash")
             if flash and not flash.Enabled then
                 flash.Enabled = true
+            end
+        end
+
+        -- Auto-Escape on Low HP
+        if Config.AutoEscapeEnabled and (os.clock() - H4MExt.lastEscapeAt) >= 4.0 then
+            local ch = LocalPlayer.Character
+            local hm = ch and ch:FindFirstChildOfClass("Humanoid")
+            if hm and hm.Health > 0 and hm.Health <= Config.AutoEscapeHp then
+                lastEscapeAt = os.clock()
+                H4MExt.triggerPanicEscape(nil, false)
             end
         end
 
@@ -5973,6 +6531,9 @@ local function startLoops()
             openNearbyDoors(root.Position, 12)
         end
 
+        -- Platform / Ground Follow (Float Walk)
+        updateH4MExt.GroundFollowPlatform(char, hum, root, dt)
+
         -- On-Foot Player Fly
         if Config.PlayerFlyEnabled and root and hum and not hum.SeatPart and not Config.AutoRobEnabled then
             if PlayerFlyState.root ~= root then
@@ -6009,22 +6570,20 @@ local function startLoops()
             stopPlayerFly()
         end
 
-        -- Phase Step / Bypass Movement
+        -- Phase Step / Bypass Movement (AC-safe velocity without CFrame teleport stacking)
         if Config.NoclipEnabled and (Config.NoclipMode == "Phase Step" or Config.NoclipMode == "Bypass") and root and hum and not hum.SeatPart and not Config.AutoRobEnabled and not Config.PlayerFlyEnabled then
             local move, cam = getCameraMoveVector()
             if cam then
                 if move.Magnitude > 0.01 then
-                    local speed = Config.NoclipMode == "Phase Step" and math.min(Config.NoclipBypassSpeed, 22) or Config.NoclipBypassSpeed
-                    if Config.NoclipMode == "Bypass" and UserInputService:IsKeyDown(Enum.KeyCode.LeftShift) then
-                        speed = speed * 1.5
+                    local maxSafe = Config.NoclipMode == "Phase Step" and 22 or 26
+                    local speed = math.min(Config.NoclipBypassSpeed, maxSafe)
+                    local flatMove = Vector3.new(move.X, 0, move.Z)
+                    local dir = (flatMove.Magnitude > 0.01) and flatMove.Unit or move.Unit
+                    local curY = root.AssemblyLinearVelocity.Y
+                    if UserInputService:IsKeyDown(Enum.KeyCode.Space) then
+                        curY = math.max(curY, 18)
                     end
-                    local vel = move.Unit * speed
-                    root.AssemblyLinearVelocity = vel
-                    if Config.NoclipMode == "Bypass" then
-                        root.CFrame = root.CFrame + (vel * dt)
-                    end
-                elseif Config.NoclipMode == "Phase Step" then
-                    root.AssemblyLinearVelocity = Vector3.new(0, 0.5, 0)
+                    root.AssemblyLinearVelocity = Vector3.new(dir.X * speed, curY, dir.Z * speed)
                 end
             end
         end
@@ -6279,6 +6838,9 @@ local function startLoops()
         if SelectedTargetPlayer == player then
             SelectedTargetPlayer = nil
         end
+        if H4MExt.LockedTargetPlayer == player then
+            LockedTargetPlayer = nil
+        end
         if RefreshPlayerListFn then
             task.defer(RefreshPlayerListFn)
         end
@@ -6288,6 +6850,8 @@ end
 --// Cleanup Registrar
 env.__H4MHubCleanup = function()
     ScriptAlive = false
+    LockedTargetPlayer = nil
+    pcall(stopSpinbot)
     pcall(function() RunService:UnbindFromRenderStep("H4MHubAimbotCam") end)
     pcall(function() RunService:UnbindFromRenderStep("H4MHubAimbot") end)
     pcall(function() RunService:UnbindFromRenderStep("H4MHubCursor") end)
@@ -6416,6 +6980,12 @@ env.__H4MHubCleanup = function()
             pcall(function() part.CanCollide = orig end)
         end
     end
+    for part, orig in pairs(H4MExt.SavedWorldCanCollide) do
+        if typeof(part) == "Instance" and part.Parent then
+            pcall(function() part.CanCollide = orig end)
+        end
+    end
+    table.clear(H4MExt.SavedWorldCanCollide)
     for pr, orig in pairs(SavedPromptHold) do
         if typeof(pr) == "Instance" and pr.Parent then
             pcall(function() pr.HoldDuration = orig end)
@@ -6460,6 +7030,16 @@ env.__H4MHubCleanup = function()
         end
     end
     table.clear(SavedRagdollHumanoids)
+    for part, orig in pairs(H4MExt.SavedAntiRagdollCarParts) do
+        if typeof(part) == "Instance" and part.Parent then
+            pcall(function() part.CanCollide = orig.CanCollide part.CanTouch = orig.CanTouch end)
+        end
+    end
+    table.clear(H4MExt.SavedAntiRagdollCarParts)
+    if H4MExt.GroundFollowPlatform then
+        pcall(function() H4MExt.GroundFollowPlatform:Destroy() end)
+        GroundFollowPlatform = nil
+    end
     if CrosshairDot then pcall(function() CrosshairDot:Remove() end) CrosshairDot = nil end
     if CrosshairDotOutline then pcall(function() CrosshairDotOutline:Remove() end) CrosshairDotOutline = nil end
     if FovCircle then pcall(function() FovCircle:Remove() end) FovCircle = nil end
@@ -6474,18 +7054,7 @@ env.__H4MHubCleanup = function()
     env.__H4MHubCleanup = nil
 end
 
--- Hotkey handler (tambahan baru — file asli belum punya)
-track(UserInputService.InputBegan:Connect(function(input, gpe)
-    if gpe or not ScriptAlive then return end
 
-    -- Spinbot toggle
-    if doesInputMatchBind(input, Config.Hotkeys.SpinbotEnabled) then
-        toggleSpinbot()
-    end
-
-    -- Aimbot hold-mode gak perlu di-handle di sini (isAimKeyDown pakai IsMouseButtonPressed)
-    -- Kalau nanti ada hotkey lain, tinggal tambah elseif di bawah ini.
-end))
 
 buildUI()
 if applyVisualSettings then applyVisualSettings() end
@@ -6494,4 +7063,5 @@ if Config.AutoLoadConfig then
     loadConfig(Config.ConfigName, true)
 end
 applyWeaponMods()
+H4MExt.syncSpinbot()
 startLoops()
